@@ -45,7 +45,7 @@ use std::sync::{Mutex, Once, OnceLock, PoisonError};
 #[cfg(windows)]
 use windows::core::{w, BOOL, PCWSTR};
 #[cfg(windows)]
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{GetLastError, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F};
 #[cfg(windows)]
@@ -301,51 +301,108 @@ pub fn capture(
     t_out: u64,
     suppress_cand: bool,
 ) -> Option<Show> {
+    let diag = !out.candidates.is_empty();
     if suppress_cand {
+        if diag {
+            timing::record(timing::EV_CAND_DIAG, timing::cand_diag::CAPTURE_SUPPRESSED, 1);
+        }
         return None;
     }
-    let (mode, selected) = candlayout::mode_of(out)?;
+    let Some((mode, selected)) = candlayout::mode_of(out) else {
+        if diag {
+            timing::record(timing::EV_CAND_DIAG, timing::cand_diag::CAPTURE_SUPPRESSED, 2);
+        }
+        return None;
+    };
     if poll::hides_first_syllable_row(cfg, out, host_is_browser()) {
+        if diag {
+            timing::record(timing::EV_CAND_DIAG, timing::cand_diag::CAPTURE_SUPPRESSED, 3);
+        }
         return None;
     }
     // SAFETY: live interfaces; out parameters are locals.
     unsafe {
         // Shared password/PIN & Edit/RichEdit ES_PASSWORD gate for BOTH D2D popup and ITfUIElementMgr (WIN-W4 F8 / W8-04).
         if crate::privacy_gate::classify_context_edit(ctx) == crate::privacy_gate::HwndEditKind::Password {
+            if diag {
+                timing::record(timing::EV_CAND_DIAG, timing::cand_diag::CAPTURE_SUPPRESSED, 4);
+            }
             return None;
         }
-        let range = composition.GetRange().ok()?;
+        let range = match composition.GetRange() {
+            Ok(r) => r,
+            Err(_) => {
+                if diag {
+                    timing::record(timing::EV_CAND_DIAG, timing::cand_diag::CAPTURE_SUPPRESSED, 5);
+                }
+                return None;
+            }
+        };
         if crate::privacy_gate::sample_range(ec, ctx, &range, false).suppress_cand {
+            if diag {
+                timing::record(timing::EV_CAND_DIAG, timing::cand_diag::CAPTURE_SUPPRESSED, 6);
+            }
             return None;
         }
         let doc_mgr = ctx.GetDocumentMgr().ok();
-        let (rect, owner) = match ctx.GetActiveView().ok() {
-            Some(view) => {
+        let (rect, owner) = match ctx.GetActiveView() {
+            Ok(view) => {
                 let mut r = RECT::default();
                 let mut clipped = BOOL(0);
                 let mut anchored = false;
                 if let Some((start, len)) = candlayout::anchor_span(out) {
                     if let Some(sub) = crate::doc::sub_range(ec, &range, start, len) {
-                        if view.GetTextExt(ec, &sub, &mut r, &mut clipped).is_ok()
-                            && candlayout::rect_usable(r.left, r.top, r.right, r.bottom)
-                        {
-                            anchored = true;
+                        match view.GetTextExt(ec, &sub, &mut r, &mut clipped) {
+                            Ok(()) => {
+                                if candlayout::rect_usable(r.left, r.top, r.right, r.bottom) {
+                                    if diag {
+                                        timing::record(timing::EV_CAND_DIAG, timing::cand_diag::GET_TEXT_EXT_SUB, 0);
+                                    }
+                                    anchored = true;
+                                } else if diag {
+                                    timing::record(timing::EV_CAND_DIAG, timing::cand_diag::GET_TEXT_EXT_SUB, 1);
+                                }
+                            }
+                            Err(e) => {
+                                if diag {
+                                    timing::record(timing::EV_CAND_DIAG, timing::cand_diag::GET_TEXT_EXT_SUB, u64::from(e.code().0 as u32));
+                                }
+                            }
                         }
+                    } else if diag {
+                        timing::record(timing::EV_CAND_DIAG, timing::cand_diag::GET_TEXT_EXT_SUB, 2);
                     }
+                } else if diag {
+                    timing::record(timing::EV_CAND_DIAG, timing::cand_diag::GET_TEXT_EXT_SUB, 2);
                 }
                 if anchored {
                     (Some(r), view.GetWnd().unwrap_or_default())
                 } else {
                     r = RECT::default();
                     clipped = BOOL(0);
-                    if view.GetTextExt(ec, &range, &mut r, &mut clipped).is_ok() {
-                        (Some(r), view.GetWnd().unwrap_or_default())
-                    } else {
-                        (None, HWND::default())
+                    match view.GetTextExt(ec, &range, &mut r, &mut clipped) {
+                        Ok(()) => {
+                            if diag {
+                                let col2 = if candlayout::rect_usable(r.left, r.top, r.right, r.bottom) { 0 } else { 1 };
+                                timing::record(timing::EV_CAND_DIAG, timing::cand_diag::GET_TEXT_EXT_RANGE, col2);
+                            }
+                            (Some(r), view.GetWnd().unwrap_or_default())
+                        }
+                        Err(e) => {
+                            if diag {
+                                timing::record(timing::EV_CAND_DIAG, timing::cand_diag::GET_TEXT_EXT_RANGE, u64::from(e.code().0 as u32));
+                            }
+                            (None, HWND::default())
+                        }
                     }
                 }
             }
-            None => (None, HWND::default()),
+            Err(e) => {
+                if diag {
+                    timing::record(timing::EV_CAND_DIAG, timing::cand_diag::GET_ACTIVE_VIEW_ERR, u64::from(e.code().0 as u32));
+                }
+                (None, HWND::default())
+            }
         };
         // Passive prediction rows never use UILess; if no text rect is available, nothing can be drawn.
         if selected.is_none() && rect.is_none() {
@@ -1756,14 +1813,30 @@ pub fn show_with_action(v: Show, on_action: Option<ActionCb>) {
 }
 
 #[cfg(windows)]
+fn record_show_abort(stage: u64) {
+    // SAFETY: plain thread-local error query.
+    let last_err = unsafe { GetLastError().0 } as u64;
+    timing::record(timing::EV_CAND_DIAG, timing::cand_diag::SHOW_INNER_ABORT, (last_err << 32) | stage);
+}
+
+#[cfg(windows)]
 fn show_inner(v: Show, on_action: Option<ActionCb>) -> bool {
-    let Some(v_rect) = v.rect else { return false };
+    let Some(v_rect) = v.rect else {
+        record_show_abort(1);
+        return false;
+    };
     let t_first = timing::now_us();
     let _dpi = DpiScope::enter();
-    let Some((d2d, dw)) = factories() else { return false };
+    let Some((d2d, dw)) = factories() else {
+        record_show_abort(2);
+        return false;
+    };
     let owner = pick_owner(v.owner);
     let fresh = state().is_none();
-    let Some(hwnd) = ensure_window(owner, v_rect.left, v_rect.bottom) else { return false };
+    let Some(hwnd) = ensure_window(owner, v_rect.left, v_rect.bottom) else {
+        record_show_abort(3);
+        return false;
+    };
     if fresh && !FIRST_DONE.swap(true, Ordering::Relaxed) {
         timing::record(timing::EV_CAND_FIRST, t_first, timing::now_us());
     }
@@ -1773,6 +1846,7 @@ fn show_inner(v: Show, on_action: Option<ActionCb>) -> bool {
         let mon = MonitorFromRect(&v_rect, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            record_show_abort(4);
             return false;
         }
         (mi.rcWork, GetDpiForWindow(hwnd))
@@ -1784,11 +1858,13 @@ fn show_inner(v: Show, on_action: Option<ActionCb>) -> bool {
     let light = light_theme();
     let footer = FooterSpec::from_parts(v.mode, v.candidate_first, v.candidate_total, v.key_scheme, v.show_settings);
     let Some((frame, regions)) = draw_mode(&d2d, &dw, &m, v.mode, &v.items, v.selected, None, footer, light, work_w, work_h) else {
+        record_show_abort(5);
         return false;
     };
     let comp = Rect { left: v_rect.left, top: v_rect.top, right: v_rect.right, bottom: v_rect.bottom };
     let (x, y) = candlayout::place(comp, frame.w, frame.h, work);
     if !present(hwnd, &frame, x, y) {
+        record_show_abort(6);
         return false;
     }
     let passive = matches!(v.mode, Mode::VerticalPred | Mode::HorizontalPred) && v.selected.is_none();
@@ -1839,6 +1915,11 @@ fn show_inner(v: Show, on_action: Option<ActionCb>) -> bool {
     for n in [v_rect.left, v_rect.top, v_rect.right, v_rect.bottom, x, y] {
         timing::diag_value(timing::EV_CAND_POS, u64::from(n as u32));
     }
+    timing::record(timing::EV_CAND_DIAG, timing::cand_diag::SHOW_WORK_LEFT, u64::from(work.left as u32));
+    timing::record(timing::EV_CAND_DIAG, timing::cand_diag::SHOW_WORK_TOP, u64::from(work.top as u32));
+    timing::record(timing::EV_CAND_DIAG, timing::cand_diag::SHOW_WORK_RIGHT, u64::from(work.right as u32));
+    timing::record(timing::EV_CAND_DIAG, timing::cand_diag::SHOW_WORK_BOTTOM, u64::from(work.bottom as u32));
+    timing::record(timing::EV_CAND_DIAG, timing::cand_diag::SHOW_DPI, u64::from(dpi));
     true
 }
 

@@ -90,6 +90,28 @@ pub const EV_HOST_PRIO: u32 = 80;
 /// 81: `PendingKey` timeout-recovery state machine event (DLL only); two numeric columns, exempt from `start <= end`,
 /// R2 numeric-only (`col1` = `pending_key_ev`, `col2` = elapsed ms, Win32 code for `BROKEN_OR_BAD`, `0`/`1` for `PICK_DISCARD`, or for `ENTER`: `0` = composing, `1` = idle first key).
 pub const EV_PENDING_KEY: u32 = 81;
+/// 82: Candidate-window visibility diagnostic event (DLL only, temporary diagnostic branch); two numeric columns,
+/// exempt from `start <= end`, R2 numeric-only (`col1` = `cand_diag`, `col2` = numeric reason / HRESULT / elem_id / packed GetLastError+stage / screen px / DPI).
+pub const EV_CAND_DIAG: u32 = 82;
+
+/// Numeric `col1` tags for event 82 (`EV_CAND_DIAG`).
+pub mod cand_diag {
+    pub const CAPTURE_SUPPRESSED: u64 = 1;
+    pub const GET_ACTIVE_VIEW_ERR: u64 = 2;
+    pub const GET_TEXT_EXT_SUB: u64 = 3;
+    pub const GET_TEXT_EXT_RANGE: u64 = 4;
+    pub const UIELEM_BEGIN_SHOW: u64 = 10;
+    pub const UIELEM_BEGIN_HIDE: u64 = 11;
+    pub const UIELEM_BEGIN_ERR: u64 = 12;
+    pub const UIELEM_UPDATE_HOST_DRAWS: u64 = 13;
+    pub const UIELEM_UPDATE_SHOW: u64 = 14;
+    pub const SHOW_INNER_ABORT: u64 = 20;
+    pub const SHOW_WORK_LEFT: u64 = 21;
+    pub const SHOW_WORK_TOP: u64 = 22;
+    pub const SHOW_WORK_RIGHT: u64 = 23;
+    pub const SHOW_WORK_BOTTOM: u64 = 24;
+    pub const SHOW_DPI: u64 = 25;
+}
 
 /// Numeric `col1` tags for event 81 (`EV_PENDING_KEY`).
 pub mod pending_key_ev {
@@ -297,7 +319,7 @@ mod tests {
         assert!(l == "3\t12\t4000000000000\n");
         assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
         assert!(l.matches('\t').count() == 2 && l.matches('\n').count() == 1 && l.ends_with('\n'));
-        for ev in [EV_ACTIVATE, EV_LOAD, EV_KEY, EV_WAIT, EV_LAUNCHED, EV_IO_FAILED, EV_PASS, EV_HOST_APPCONTAINER, EV_HOST_PEAK, EV_CAND_UPDATE, EV_CAND_FIRST, EV_CAND_POS, EV_WARM, EV_WARM_FAILED, EV_KEY_SCHEME, EV_POLL, EV_RERANK_SHOWN, EV_KEY_PENDING, EV_RERANK_RUN, EV_RERANK_SETTING, EV_LEFT_CTX, EV_BUILD_MISMATCH, EV_DOC_APPLY_FAILED, EV_HOST_PRIO, EV_PENDING_KEY] {
+        for ev in [EV_ACTIVATE, EV_LOAD, EV_KEY, EV_WAIT, EV_LAUNCHED, EV_IO_FAILED, EV_PASS, EV_HOST_APPCONTAINER, EV_HOST_PEAK, EV_CAND_UPDATE, EV_CAND_FIRST, EV_CAND_POS, EV_WARM, EV_WARM_FAILED, EV_KEY_SCHEME, EV_POLL, EV_RERANK_SHOWN, EV_KEY_PENDING, EV_RERANK_RUN, EV_RERANK_SETTING, EV_LEFT_CTX, EV_BUILD_MISMATCH, EV_DOC_APPLY_FAILED, EV_HOST_PRIO, EV_PENDING_KEY, EV_CAND_DIAG] {
             let l = format_line(ev, 0, u64::MAX);
             assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
         }
@@ -379,5 +401,40 @@ mod tests {
         }
         let reap_line = format_line(EV_DOC_APPLY_FAILED, doc_apply_site::PENDING_REAP, 0x8000_4005);
         assert!(reap_line.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
+    }
+
+    #[test]
+    fn cand_diag_event_and_tags_are_r2_numeric() {
+        assert_eq!(EV_CAND_DIAG, 82);
+        let tags = [
+            cand_diag::CAPTURE_SUPPRESSED,
+            cand_diag::GET_ACTIVE_VIEW_ERR,
+            cand_diag::GET_TEXT_EXT_SUB,
+            cand_diag::GET_TEXT_EXT_RANGE,
+            cand_diag::UIELEM_BEGIN_SHOW,
+            cand_diag::UIELEM_BEGIN_HIDE,
+            cand_diag::UIELEM_BEGIN_ERR,
+            cand_diag::UIELEM_UPDATE_HOST_DRAWS,
+            cand_diag::UIELEM_UPDATE_SHOW,
+            cand_diag::SHOW_INNER_ABORT,
+            cand_diag::SHOW_WORK_LEFT,
+            cand_diag::SHOW_WORK_TOP,
+            cand_diag::SHOW_WORK_RIGHT,
+            cand_diag::SHOW_WORK_BOTTOM,
+            cand_diag::SHOW_DPI,
+        ];
+        assert_eq!(tags, [1, 2, 3, 4, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25]);
+        let unique: std::collections::HashSet<u64> = tags.iter().copied().collect();
+        assert_eq!(unique.len(), tags.len());
+        for tag in tags {
+            for col2 in [0u64, 1, 0x8000_4005, 0xFFFF_FFFF, ((-1920i32) as u32) as u64, (1400u64 << 32) | 6] {
+                let l = format_line(EV_CAND_DIAG, tag, col2);
+                assert!(l.bytes().all(|b| b.is_ascii_digit() || b == b'\t' || b == b'\n'));
+                assert_eq!(l.matches('\t').count(), 2);
+                assert_eq!(l.matches('\n').count(), 1);
+                assert!(l.ends_with('\n'));
+                assert_eq!(l, format!("82\t{tag}\t{col2}\n"));
+            }
+        }
     }
 }

@@ -21,6 +21,7 @@
 
 use crate::guard;
 use crate::guids::UI_ELEMENT_CAND;
+use crate::timing;
 use std::cell::RefCell;
 use windows::core::{BOOL, BSTR, GUID};
 use windows::Win32::Foundation::{
@@ -576,6 +577,12 @@ pub fn update_or_begin(
                 end_active();
                 return Decision::DrawD2D;
             }
+            let tag = if host_hides_d2d {
+                timing::cand_diag::UIELEM_UPDATE_HOST_DRAWS
+            } else {
+                timing::cand_diag::UIELEM_UPDATE_SHOW
+            };
+            timing::record(timing::EV_CAND_DIAG, tag, u64::from(elem_id));
             return if host_hides_d2d { Decision::HostDraws } else { Decision::DrawD2D };
         }
         Existing::Different => {
@@ -593,13 +600,29 @@ pub fn update_or_begin(
     // SAFETY: ZERO `RefCell` borrows held (`ACTIVE` and `elem.cache` are both unborrowed), so synchronous
     // `ITfUIElementSink` callbacks (`GetCount`/`GetString`/`GetPageIndex`) cannot double-borrow panic.
     let res = unsafe { mgr.BeginUIElement(&iface, &mut bshow, &mut elem_id) };
-    if res.is_err() || elem_id == TF_INVALID_UIELEMENTID {
+    if let Err(e) = res {
+        timing::record(timing::EV_CAND_DIAG, timing::cand_diag::UIELEM_BEGIN_ERR, u64::from(e.code().0 as u32));
+        // Clear & zero immediately in case a misbehaving sink kept a COM reference; never call Update/End on invalid ID.
+        elem.clear_cache();
+        return Decision::DrawD2D;
+    }
+    if elem_id == TF_INVALID_UIELEMENTID {
+        timing::record(timing::EV_CAND_DIAG, timing::cand_diag::UIELEM_BEGIN_ERR, 0xFFFF_FFFF);
         // Clear & zero immediately in case a misbehaving sink kept a COM reference; never call Update/End on invalid ID.
         elem.clear_cache();
         return Decision::DrawD2D;
     }
 
     let host_hides_d2d = !bshow.as_bool();
+    timing::record(
+        timing::EV_CAND_DIAG,
+        if host_hides_d2d {
+            timing::cand_diag::UIELEM_BEGIN_HIDE
+        } else {
+            timing::cand_diag::UIELEM_BEGIN_SHOW
+        },
+        u64::from(elem_id),
+    );
     let _ = ACTIVE.try_with(|cell| {
         if let Ok(mut g) = cell.try_borrow_mut() {
             *g = Some(Active { mgr: mgr.clone(), elem, elem_id, host_hides_d2d });

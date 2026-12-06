@@ -1,0 +1,79 @@
+name: Diagnostic Candidate MSI (EV_CAND_DIAG=82)
+
+# Isolated temporary workflow for branch `diag/win-cand-ev82` (never merged to main).
+# Builds an x64 timing-enabled v1.0.0-equivalent MSI (`AllowSameVersionUpgrades="yes"`)
+# with numeric-only `EV_CAND_DIAG = 82` diagnostics to diagnose invisible candidate windows.
+on:
+  push:
+    branches: [diag/win-cand-ev82]
+
+concurrency:
+  group: diag-cand-msi-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  diag-msi-x64:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: 1.97.1
+
+      - name: Fetch the language model
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/fetch-models.sh
+
+      - name: Test shanjie-tip (release-ids,timing)
+        run: |
+          cargo test --release --locked --target-dir build/msi/diag/cargo -p shanjie-tip --features release-ids,timing
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build x64 timing binaries
+        run: |
+          $env:SHANJIE_VERSION = '1.0.0'
+          $env:SHANJIE_BUILD_ID = "cand-diag-ev82-$($env:GITHUB_RUN_NUMBER)"
+          ./scripts/windows/build-msi.ps1 binaries -Arch x64 -Out build/msi/diag -Timing
+
+      - name: Verify timing markers
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = @(& $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe') | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin.exe not found' }
+          foreach ($f in 'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe') {
+            $exports = @(& $dumpbin -nologo /exports "build/msi/diag/bin/$f" | ForEach-Object { $_.TrimEnd("`r") })
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin exited with $LASTEXITCODE" }
+            if (-not ($exports -match '\sSjMarkTiming(\s|$)')) { throw "$f of the timing build has no SjMarkTiming export" }
+            Write-Host "$f exports SjMarkTiming"
+          }
+
+      - name: Pack MSI and compute SHA-256
+        run: |
+          $env:SHANJIE_VERSION = '1.0.0'
+          $msiOut = 'build/msi/out/bopomola-1.0.0-x64-cand-diag.msi'
+          ./scripts/windows/build-msi.ps1 msi -Arch x64 -Bin build/msi/diag/bin -Variant A -Out $msiOut
+          $name = [IO.Path]::GetFileName($msiOut)
+          $line = '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $msiOut).Hash.ToLowerInvariant(), $name
+          Write-Host $line
+          [IO.File]::WriteAllText([IO.Path]::GetFullPath("$msiOut.sha256", (Get-Location).Path), "$line`n", [Text.UTF8Encoding]::new($false))
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-msi-cand-diag-x64
+          path: |
+            build/msi/out/bopomola-1.0.0-x64-cand-diag.msi
+            build/msi/out/bopomola-1.0.0-x64-cand-diag.msi.sha256
+          if-no-files-found: error
+          retention-days: 7
